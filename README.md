@@ -62,6 +62,34 @@ The values found before the first `enable` are saved in `~/.local/state/linux-la
 `disable` and `revert` put them back. All changes apply immediately, with no reboot, and the files keep
 them after a reboot.
 
+## Measured
+
+One full check run of a large Rust workspace (tests and a release build, capped at 6 GB of memory,
+4 build jobs) on a Lenovo Legion 5 16IRX9 (Core i9-14900HX, 32 GB, Kingston NV2 SSD), with all
+three features on:
+
+| | Before (5 recent runs) | With all three features on (1 run) |
+|---|---|---|
+| Test step | 446–578 s | 423 s |
+| Power mode during the run | balanced | performance from about 1 min in; balanced again 6 min after the run ended |
+| Fan | 3,900 rpm | 4,800 rpm |
+| CPU slowed by heat | not measured | 34% of the run, median 96 °C |
+| All programs waiting on the disk (median) | 10–26% (spot readings) | 42% |
+| Swap traffic during the run | not measured | 3 MB in, 0 MB out |
+
+What this shows on that laptop:
+
+- **The watcher** switched up as soon as the build heated the CPU, spun the fans harder, and the
+  test step was the fastest of the recent runs. The CPU still reached its heat limit, because
+  performance mode also raises the power it may draw. It took 6 minutes, not 3, to hand the mode
+  back: short bursts of activity after the build kept restarting its calm count.
+- **zswap and swappiness** had nothing to do in this run: memory never ran short, so nothing was
+  swapped. They matter when memory fills up, for example with two builds at once.
+- **The disk**, not swap, is what made the desktop wait: the build's own writes kept every program
+  waiting on the disk for 42% of the run. None of the three features changes that.
+
+One run is not a benchmark: the earlier runs differ in what was rebuilt and what else ran beside them.
+
 ## Requirements
 
 - Linux with systemd, Python 3.10 or newer at `/usr/bin/python3`
