@@ -47,7 +47,18 @@ class PolicyTests(unittest.TestCase):
         samples = [(t, reading()) for t in range(0, 22, 2)]
         samples += [(t, reading(**CALM)) for t in range(22, 210, 2)]
         self.assertEqual(run_policy(self.policy, samples),
-                         [(20, lt.Decision.HOLD), (202, lt.Decision.RELEASE)])
+                         [(20, lt.Decision.HOLD), (200, lt.Decision.RELEASE)])
+
+    def test_short_spikes_in_a_calm_spell_do_not_restart_the_calm_count(self):
+        samples = [(t, reading()) for t in range(0, 22, 2)]
+        samples += [(t, reading(temp_c=80.0) if t % 60 == 0 else reading(**CALM)) for t in range(22, 260, 2)]
+        self.assertEqual(run_policy(self.policy, samples),
+                         [(20, lt.Decision.HOLD), (200, lt.Decision.RELEASE)])
+
+    def test_keeps_holding_while_the_calm_spell_averages_hot(self):
+        samples = [(t, reading()) for t in range(0, 22, 2)]
+        samples += [(t, reading() if t % 4 == 0 else reading(**CALM)) for t in range(22, 400, 2)]
+        self.assertEqual(run_policy(self.policy, samples), [(20, lt.Decision.HOLD)])
 
     def test_hands_back_at_once_when_unplugged(self):
         samples = [(t, reading()) for t in range(0, 22, 2)] + [(22, reading(on_mains=False))]
@@ -78,6 +89,18 @@ class FakeTree:
         self.write(self.paths.swappiness, "60\n")
         self.write(self.paths.zswap_param("enabled"), "N\n")
         self.write(self.paths.zswap_param("compressor"), "lzo\n")
+        self.root_dev = self.add_disk("nvme1n1", partition="nvme1n1p3", dev="259:8")
+
+    def add_disk(self, disk: str, partition: str, dev: str) -> tuple[int, int]:
+        """A disk in sysfs whose partition is the block device at major:minor `dev`."""
+        part = self.paths.sys / "devices/pci0000:00/nvme" / disk / partition
+        self.write(part / "partition", "3\n")
+        self.write(self.paths.sys / "block" / disk / "queue/scheduler", "[none] mq-deadline\n")
+        link = self.paths.sys / "dev/block" / dev
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(part)
+        major, minor = dev.split(":")
+        return int(major), int(minor)
 
     @staticmethod
     def write(path: Path, text: str) -> None:
@@ -108,8 +131,12 @@ class FeatureTests(unittest.TestCase):
     def executor(self, dry_run: bool) -> lt.Executor:
         return lt.Executor(dry_run, out=self.lines.append, runner=self.runner)
 
+    def features(self):
+        serials = {"nvme1n1": "KINGSTON_SNV2S1000G_SERIAL_1"}
+        return lt.all_features(self.paths, root_dev=self.tree.root_dev, serial_of=serials.get)
+
     def change(self, names, enable, dry_run=False):
-        features = lt.select_features(names, lt.all_features(self.paths))
+        features = lt.select_features(names, self.features())
         lt.change(self.paths, features, enable, dry_run, self.executor(dry_run))
 
     def test_dry_run_enable_changes_nothing_and_prints_every_step(self):
@@ -172,6 +199,43 @@ class FeatureTests(unittest.TestCase):
         lt.cmd_revert(self.paths, dry_run=False, executor=self.executor(False))
         for path in (self.paths.unit, self.paths.installed_script, self.paths.install_dir, self.paths.state):
             self.assertFalse(path.exists(), path)
+
+    def tee_writes(self):
+        return [(argv[-1], text) for argv, text in self.runner.calls if argv[:2] == ["sudo", "tee"]]
+
+    def test_disk_priority_rule_names_the_system_disk_by_serial_not_by_its_kernel_name(self):
+        self.change(["disk-priority"], enable=True)
+        rule = dict(self.tee_writes())[str(self.paths.udev_rule)]
+        self.assertIn('ENV{ID_SERIAL}=="KINGSTON_SNV2S1000G_SERIAL_1"', rule)
+        self.assertIn('ATTR{queue/scheduler}="bfq"', rule)
+        self.assertNotIn("nvme1n1", rule)
+
+    def test_disk_priority_switches_the_system_disk_to_bfq_now(self):
+        self.change(["disk-priority"], enable=True)
+        scheduler = str(self.paths.sys / "block/nvme1n1/queue/scheduler")
+        self.assertIn((scheduler, "bfq"), self.tee_writes())
+
+    def test_disk_priority_disable_restores_the_scheduler_found_before_enable(self):
+        self.change(["disk-priority"], enable=True)
+        self.tree.write(self.paths.udev_rule, "rule\n")
+        self.runner.calls.clear()
+        self.change(["disk-priority"], enable=False)
+        self.assertEqual(self.tee_writes(), [(str(self.paths.sys / "block/nvme1n1/queue/scheduler"), "none")])
+        self.assertIn((["sudo", "rm", "-f", str(self.paths.udev_rule)], None), self.runner.calls)
+
+    def test_system_disk_is_found_under_an_encrypted_root(self):
+        self.tree.add_disk("nvme0n1", partition="nvme0n1p2", dev="259:2")
+        dm = self.paths.sys / "devices/virtual/block/dm-0"
+        (dm / "slaves").mkdir(parents=True)
+        (dm / "slaves/nvme0n1p2").symlink_to(self.paths.sys / "devices/pci0000:00/nvme/nvme0n1/nvme0n1p2")
+        (self.paths.sys / "dev/block/252:0").symlink_to(dm)
+        self.assertEqual(lt.system_disk(self.paths, (252, 0)), "nvme0n1")
+
+    def test_disk_priority_without_a_known_disk_changes_nothing(self):
+        features = lt.all_features(self.paths, root_dev=(8, 99), serial_of=lambda disk: None)
+        lt.change(self.paths, lt.select_features(["disk-priority"], features), True, False, self.executor(False))
+        self.assertEqual(self.runner.calls, [])
+        self.assertTrue(any("could not find" in line for line in self.lines))
 
     def test_unknown_feature_is_refused(self):
         with self.assertRaises(SystemExit):

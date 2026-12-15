@@ -11,13 +11,15 @@ and undone on its own.
 | `watcher` | Switches the laptop to its performance power mode while the CPU is hot or busy, and back to balanced once it calms down. Performance mode runs the fans harder and lets the CPU draw more power. | power-profiles-daemon, python3-gi |
 | `zswap` | Keeps memory that is swapped out compressed in RAM (zstd) first, so less of it goes to the disk. | root (sudo) |
 | `swappiness` | Sets `vm.swappiness` to 10, so the kernel pushes app memory out to swap less eagerly. | root (sudo) |
+| `disk-priority` | Switches the disk that holds `/` to the BFQ scheduler, which serves interactive programs ahead of long background writes such as builds. The disk is matched by its serial number, because kernel names like `nvme0n1` can swap between boots. | root (sudo), the kernel's bfq module |
 
 ### How the watcher decides
 
 - **Switches up** after the CPU package has been at 85 °C or more, or more than half its threads
   busy, for 20 seconds. Only on mains power, and only from the balanced mode.
-- **Switches back** after it has stayed below 75 °C with fewer than 20% of threads busy for 3 minutes,
-  or as soon as the laptop is unplugged.
+- **Switches back** once it has held the mode for 3 minutes and those 3 minutes averaged below 75 °C
+  with fewer than 20% of threads busy, or as soon as the laptop is unplugged. Short bursts of
+  activity do not restart the count.
 - **Respects your choice.** If you pick a power mode yourself while the watcher holds performance,
   it leaves the mode alone for 30 minutes. It only switches up from balanced, so power-saver and
   performance set by you are left alone.
@@ -47,7 +49,7 @@ cd linux-laptop-kit
 | `monitor` | Live view of temperature, fan, power mode, swap, zswap and disk stalls. `--once` prints one snapshot. |
 | `watch` | The watcher loop the service runs. `--dry-run --verbose` shows what it would do without holding anything. |
 
-`FEATURE` is `watcher`, `zswap`, `swappiness` or `all`. `enable`, `disable`, `revert` and `watch`
+`FEATURE` is `watcher`, `zswap`, `swappiness`, `disk-priority` or `all`. `enable`, `disable`, `revert` and `watch`
 take `--dry-run`, which prints each step and changes nothing.
 
 ## What it changes
@@ -57,6 +59,7 @@ take `--dry-run`, which prints each step and changes nothing.
 | `watcher` | `~/.config/systemd/user/linux-laptop-kit-watcher.service`, a copy of the script in `~/.local/share/linux-laptop-kit/` | the power mode, only while it holds it |
 | `zswap` | `/etc/tmpfiles.d/linux-laptop-kit-zswap.conf`, `/etc/modules-load.d/linux-laptop-kit.conf` | `/sys/module/zswap/parameters/{enabled,compressor}` |
 | `swappiness` | `/etc/sysctl.d/90-linux-laptop-kit.conf` | `vm.swappiness` |
+| `disk-priority` | `/etc/udev/rules.d/65-linux-laptop-kit-disk-priority.rules`, `/etc/modules-load.d/linux-laptop-kit-bfq.conf` | `/sys/block/<system disk>/queue/scheduler` |
 
 The values found before the first `enable` are saved in `~/.local/state/linux-laptop-kit/state.json`.
 `disable` and `revert` put them back. All changes apply immediately, with no reboot, and the files keep
@@ -95,7 +98,7 @@ One run is not a benchmark: the earlier runs differ in what was rebuilt and what
 - Linux with systemd, Python 3.10 or newer at `/usr/bin/python3`
 - For `watcher`: power-profiles-daemon with a performance mode, and python3-gi (both standard on
   Ubuntu desktop)
-- For `zswap` and `swappiness`: sudo rights
+- For `zswap`, `swappiness` and `disk-priority`: sudo rights
 
 Made and checked on Ubuntu 26.04 (kernel 7.0) on a Lenovo Legion 5 16IRX9. `check` reports anything
 missing on other machines before anything changes.

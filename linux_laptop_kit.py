@@ -6,6 +6,9 @@ Features, each enabled or disabled on its own:
               on mains power only, and hand it back once things calm down
   zswap       keep swapped-out memory compressed in RAM (zstd) before it reaches the disk
   swappiness  push app memory out to swap less eagerly (vm.swappiness 10)
+  disk-priority
+              the BFQ scheduler on the system disk, so the desktop waits less behind
+              background writes such as builds
 
 Commands:
   status                 what is on, and the live values behind it
@@ -17,7 +20,7 @@ Commands:
   monitor                live view of temperature, power mode, swap and disk stalls
   watch                  the watcher loop itself (the background service runs this)
 
-FEATURE is watcher, zswap, swappiness or all. enable, disable, revert and watch take
+FEATURE is watcher, zswap, swappiness, disk-priority or all. enable, disable, revert and watch take
 --dry-run: every step is printed and nothing is changed.
 """
 
@@ -32,6 +35,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -86,6 +90,18 @@ class Paths:
     @property
     def modules_conf(self) -> Path:
         return self.etc / "modules-load.d/linux-laptop-kit.conf"
+
+    @property
+    def udev_rule(self) -> Path:
+        # after 60-persistent-storage.rules, which sets the ID_SERIAL the rule matches on
+        return self.etc / "udev/rules.d/65-linux-laptop-kit-disk-priority.rules"
+
+    @property
+    def bfq_modules_conf(self) -> Path:
+        return self.etc / "modules-load.d/linux-laptop-kit-bfq.conf"
+
+    def scheduler(self, disk: str) -> Path:
+        return self.sys / "block" / disk / "queue/scheduler"
 
     def zswap_param(self, name: str) -> Path:
         return self.sys / "module/zswap/parameters" / name
@@ -342,9 +358,9 @@ class Thresholds:
     hot_c: float = 85.0         # package temperature that counts as hot
     busy: float = 0.50          # share of all CPU threads busy that counts as busy
     rise_s: float = 20.0        # hot or busy this long before switching up
-    cool_c: float = 75.0        # below this, and below idle_busy, counts as calm
+    cool_c: float = 75.0        # an average below this, and below idle_busy, counts as calm
     idle_busy: float = 0.20
-    calm_s: float = 180.0       # calm this long before handing the mode back
+    calm_s: float = 180.0       # held at least this long, and calm on average over this long, to hand back
     backoff_s: float = 1800.0   # leave the mode alone this long after someone else changes it
 
 
@@ -369,7 +385,8 @@ class PerfPolicy:
         self.t = thresholds
         self.holding = False
         self._pressure_since: float | None = None
-        self._calm_since: float | None = None
+        self._held_since = 0.0
+        self._recent: deque[tuple[float, float, float]] = deque()  # (time, temp, busy) while holding
         self._backoff_until = float("-inf")
 
     def decide(self, r: Reading, now: float) -> Decision:
@@ -391,21 +408,23 @@ class PerfPolicy:
             self._pressure_since = now
         if now - self._pressure_since < self.t.rise_s:
             return Decision.STAY
-        self.holding, self._calm_since = True, None
+        self.holding, self._held_since = True, now
+        self._recent.clear()
         return Decision.HOLD
 
     def _while_holding(self, r: Reading, now: float) -> Decision:
         if not r.on_mains:
             return self._release()
-        calm = r.temp_c < self.t.cool_c and r.busy < self.t.idle_busy
-        if not calm:
-            self._calm_since = None
+        self._recent.append((now, r.temp_c, r.busy))
+        while self._recent[0][0] <= now - self.t.calm_s:
+            self._recent.popleft()
+        if now - self._held_since < self.t.calm_s:
             return Decision.STAY
-        if self._calm_since is None:
-            self._calm_since = now
-        if now - self._calm_since < self.t.calm_s:
-            return Decision.STAY
-        return self._release()
+        mean_temp = sum(e[1] for e in self._recent) / len(self._recent)
+        mean_busy = sum(e[2] for e in self._recent) / len(self._recent)
+        if mean_temp < self.t.cool_c and mean_busy < self.t.idle_busy:
+            return self._release()
+        return Decision.STAY
 
     def _release(self) -> Decision:
         self.holding, self._pressure_since = False, None
@@ -712,8 +731,119 @@ class WatcherFeature(Feature):
         return ok and not ours, "; ".join(ours) or "valid"
 
 
-def all_features(paths: Paths) -> list[Feature]:
-    return [WatcherFeature(paths), ZswapFeature(paths), SwappinessFeature(paths)]
+def root_device() -> tuple[int, int]:
+    device = os.stat("/").st_dev
+    return os.major(device), os.minor(device)
+
+
+def system_disk(paths: Paths, root_dev: tuple[int, int]) -> str | None:
+    """The kernel name of the disk that holds /, through encryption or LVM to the disk below."""
+    node = (paths.sys / "dev/block" / f"{root_dev[0]}:{root_dev[1]}").resolve()
+    if not node.exists():
+        return None
+    while node.name.startswith("dm-"):
+        below = sorted((node / "slaves").iterdir()) if (node / "slaves").is_dir() else []
+        if not below:
+            return None
+        node = below[0].resolve()
+    return node.parent.name if (node / "partition").exists() else node.name
+
+
+def udev_serial(disk: str) -> str | None:
+    ok, output = command_ok(["udevadm", "info", "--query=property", f"--name=/dev/{disk}"])
+    values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line) if ok else {}
+    return values.get("ID_SERIAL")
+
+
+def active_scheduler(text: str | None) -> str | None:
+    """'[none] mq-deadline' -> 'none'."""
+    chosen = [word[1:-1] for word in (text or "").split() if word.startswith("[")]
+    return chosen[0] if chosen else None
+
+
+class DiskPriorityFeature(Feature):
+    name = "disk-priority"
+    summary = "the BFQ scheduler on the system disk, so the desktop waits less behind background writes"
+    scheduler_name = "bfq"
+
+    def __init__(self, paths: Paths, root_dev: tuple[int, int] | None = None,
+                 serial_of: Callable[[str], str | None] = udev_serial):
+        super().__init__(paths)
+        self.root_dev = root_dev or root_device()
+        self.serial_of = serial_of
+
+    def disk(self) -> str | None:
+        return system_disk(self.paths, self.root_dev)
+
+    def rule_text(self, serial: str) -> str:
+        # Matched by serial: kernel names such as nvme0n1 can swap between boots.
+        return ("# linux-laptop-kit: the BFQ scheduler on the system disk\n"
+                'ACTION=="add|change", SUBSYSTEM=="block", ENV{DEVTYPE}=="disk", '
+                f'ENV{{ID_SERIAL}}=="{serial}", ATTR{{queue/scheduler}}="{self.scheduler_name}"\n')
+
+    def configured(self) -> bool:
+        return self.paths.udev_rule.exists()
+
+    def status(self) -> str:
+        disk = self.disk()
+        running = active_scheduler(read_text(self.paths.scheduler(disk))) if disk else None
+        return f"{'on' if self.configured() else 'off'}  (system disk {disk or '?'} scheduler {running or '?'}, " \
+               f"kept at boot: {'yes' if self.configured() else 'no'})"
+
+    def enable_steps(self, state: State) -> list[Step]:
+        disk = self.disk()
+        serial = self.serial_of(disk) if disk else None
+        if not (disk and serial):
+            return [Note("could not find the system disk or its serial number; nothing changed")]
+        state.remember("disk-priority.scheduler", active_scheduler(read_text(self.paths.scheduler(disk))))
+        return [WriteFile(self.paths.bfq_modules_conf, f"# linux-laptop-kit\n{self.scheduler_name}\n", root=True),
+                WriteFile(self.paths.udev_rule, self.rule_text(serial), root=True),
+                Run(("modprobe", self.scheduler_name), root=True),
+                WriteFile(self.paths.scheduler(disk), self.scheduler_name, root=True)]
+
+    def disable_steps(self, state: State, assume_on: bool = False) -> list[Step]:
+        steps: list[Step] = []
+        if assume_on or self.configured():
+            steps += [RemoveFile(self.paths.udev_rule, root=True),
+                      RemoveFile(self.paths.bfq_modules_conf, root=True)]
+        original, disk = state.original("disk-priority.scheduler"), self.disk()
+        if original is None or disk is None:
+            steps.append(Note("no scheduler recorded before enable; the running one is left as it is"))
+        else:
+            steps.append(WriteFile(self.paths.scheduler(disk), original, root=True))
+        return steps
+
+    def checks(self) -> list[Check]:
+        disk = self.disk()
+        serial = self.serial_of(disk) if disk else None
+        offered = read_text(self.paths.scheduler(disk)) if disk else None
+        loadable, detail = (True, "offered") if offered and self.scheduler_name in offered.split() \
+            else command_ok(["modprobe", "--dry-run", self.scheduler_name])
+        rule_ok, rule_detail = self._rule_valid(serial or "check")
+        return [
+            Check("the system disk is found", disk is not None, disk or "no disk under /"),
+            Check("its serial number is known", serial is not None, serial or ""),
+            Check("its scheduler can be changed", offered is not None, offered or ""),
+            Check("the BFQ scheduler can be loaded", loadable, detail),
+            Check("boot settings folders exist",
+                  self.paths.udev_rule.parent.is_dir() and self.paths.bfq_modules_conf.parent.is_dir()),
+            Check("the boot rule parses", rule_ok, rule_detail),
+            sudo_check(),
+        ]
+
+    def _rule_valid(self, serial: str) -> tuple[bool, str]:
+        with tempfile.TemporaryDirectory() as folder:
+            draft = Path(folder) / self.paths.udev_rule.name
+            draft.write_text(self.rule_text(serial))
+            ok, output = command_ok(["udevadm", "verify", str(draft)])
+        problems = [line for line in output.splitlines() if "ignoring" in line or "failed" in line]
+        return ok, "; ".join(problems) or "parsed"
+
+
+def all_features(paths: Paths, root_dev: tuple[int, int] | None = None,
+                 serial_of: Callable[[str], str | None] = udev_serial) -> list[Feature]:
+    return [WatcherFeature(paths), ZswapFeature(paths), SwappinessFeature(paths),
+            DiskPriorityFeature(paths, root_dev, serial_of)]
 
 
 def select_features(names: list[str], features: list[Feature]) -> list[Feature]:
@@ -728,7 +858,7 @@ def select_features(names: list[str], features: list[Feature]) -> list[Feature]:
 
 def ask_features(verb: str, features: list[Feature]) -> list[Feature]:
     if not sys.stdin.isatty():
-        raise SystemExit(f"name the features to {verb} (watcher, zswap, swappiness or all)")
+        raise SystemExit(f"name the features to {verb} (watcher, zswap, swappiness, disk-priority or all)")
     chosen = []
     for feature in features:
         answer = input(f"{verb.capitalize()} {feature.name}: {feature.summary}? [y/N] ")
@@ -770,7 +900,7 @@ def cmd_revert(paths: Paths, dry_run: bool, executor: Executor | None = None) ->
 
 def cmd_status(paths: Paths) -> None:
     for feature in all_features(paths):
-        print(f"  {feature.name:<11} {feature.status()}")
+        print(f"  {feature.name:<14} {feature.status()}")
 
 
 def cmd_check(paths: Paths, features: list[Feature], simulate_s: float) -> int:
