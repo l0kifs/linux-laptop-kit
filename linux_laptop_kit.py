@@ -355,9 +355,9 @@ class PowerProfiles:
 
 @dataclass(frozen=True)
 class Thresholds:
-    hot_c: float = 85.0         # package temperature that counts as hot
-    busy: float = 0.50          # share of all CPU threads busy that counts as busy
-    rise_s: float = 20.0        # hot or busy this long before switching up
+    hot_c: float = 85.0         # an average package temperature at or above this counts as hot
+    busy: float = 0.50          # an average share of all CPU threads busy that counts as busy
+    rise_s: float = 20.0        # watched at least this long, and hot or busy on average over it, to switch up
     cool_c: float = 75.0        # an average below this, and below idle_busy, counts as calm
     idle_busy: float = 0.20
     calm_s: float = 180.0       # held at least this long, and calm on average over this long, to hand back
@@ -378,15 +378,42 @@ class Decision(Enum):
     RELEASE = "release"
 
 
+class RollingAverage:
+    """Readings over the last `span` seconds, so one brief spike or dip does not decide alone."""
+
+    def __init__(self, span: float):
+        self.span = span
+        self.started = 0.0
+        self._readings: deque[tuple[float, float, float]] = deque()  # (time, temp, busy)
+
+    def restart(self, now: float) -> None:
+        self.started = now
+        self._readings.clear()
+
+    def add(self, now: float, r: Reading) -> None:
+        self._readings.append((now, r.temp_c, r.busy))
+        while self._readings[0][0] <= now - self.span:
+            self._readings.popleft()
+
+    def full(self, now: float) -> bool:
+        return now - self.started >= self.span
+
+    def temp(self) -> float:
+        return sum(e[1] for e in self._readings) / len(self._readings)
+
+    def busy(self) -> float:
+        return sum(e[2] for e in self._readings) / len(self._readings)
+
+
 class PerfPolicy:
     """Decides when to hold performance mode. Pure: readings and times in, decisions out."""
 
     def __init__(self, thresholds: Thresholds = Thresholds()):
         self.t = thresholds
         self.holding = False
-        self._pressure_since: float | None = None
-        self._held_since = 0.0
-        self._recent: deque[tuple[float, float, float]] = deque()  # (time, temp, busy) while holding
+        self._rise = RollingAverage(thresholds.rise_s)  # while allowed to switch up
+        self._calm = RollingAverage(thresholds.calm_s)  # while holding
+        self._watching = False
         self._backoff_until = float("-inf")
 
     def decide(self, r: Reading, now: float) -> Decision:
@@ -396,38 +423,37 @@ class PerfPolicy:
         """Someone else changed the mode while we held it: theirs to keep for a while."""
         self.holding = False
         self._backoff_until = now + self.t.backoff_s
-        self._pressure_since = None
+        self._watching = False
 
     def _while_idle(self, r: Reading, now: float) -> Decision:
-        allowed = now >= self._backoff_until and r.on_mains and r.profile == "balanced"
-        pressured = r.temp_c >= self.t.hot_c or r.busy >= self.t.busy
-        if not (allowed and pressured):
-            self._pressure_since = None
+        if not (now >= self._backoff_until and r.on_mains and r.profile == "balanced"):
+            self._watching = False
             return Decision.STAY
-        if self._pressure_since is None:
-            self._pressure_since = now
-        if now - self._pressure_since < self.t.rise_s:
+        if not self._watching:
+            self._rise.restart(now)
+            self._watching = True
             return Decision.STAY
-        self.holding, self._held_since = True, now
-        self._recent.clear()
+        self._rise.add(now, r)
+        if not self._rise.full(now):
+            return Decision.STAY
+        if self._rise.temp() < self.t.hot_c and self._rise.busy() < self.t.busy:
+            return Decision.STAY
+        self.holding, self._watching = True, False
+        self._calm.restart(now)
         return Decision.HOLD
 
     def _while_holding(self, r: Reading, now: float) -> Decision:
         if not r.on_mains:
             return self._release()
-        self._recent.append((now, r.temp_c, r.busy))
-        while self._recent[0][0] <= now - self.t.calm_s:
-            self._recent.popleft()
-        if now - self._held_since < self.t.calm_s:
+        self._calm.add(now, r)
+        if not self._calm.full(now):
             return Decision.STAY
-        mean_temp = sum(e[1] for e in self._recent) / len(self._recent)
-        mean_busy = sum(e[2] for e in self._recent) / len(self._recent)
-        if mean_temp < self.t.cool_c and mean_busy < self.t.idle_busy:
+        if self._calm.temp() < self.t.cool_c and self._calm.busy() < self.t.idle_busy:
             return self._release()
         return Decision.STAY
 
     def _release(self) -> Decision:
-        self.holding, self._pressure_since = False, None
+        self.holding, self._watching = False, False
         return Decision.RELEASE
 
 

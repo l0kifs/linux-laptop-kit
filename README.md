@@ -15,8 +15,9 @@ and undone on its own.
 
 ### How the watcher decides
 
-- **Switches up** after the CPU package has been at 85 °C or more, or more than half its threads
-  busy, for 20 seconds. Only on mains power, and only from the balanced mode.
+- **Switches up** once the last 20 seconds averaged 85 °C or more on the CPU package, or more than
+  half its threads busy. Brief dips do not restart the count. Only on mains power, and only from the
+  balanced mode.
 - **Switches back** once it has held the mode for 3 minutes and those 3 minutes averaged below 75 °C
   with fewer than 20% of threads busy, or as soon as the laptop is unplugged. Short bursts of
   activity do not restart the count.

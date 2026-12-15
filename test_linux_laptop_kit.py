@@ -25,10 +25,23 @@ class PolicyTests(unittest.TestCase):
         decisions = run_policy(self.policy, [(t, reading()) for t in range(0, 30, 2)])
         self.assertEqual(decisions, [(20, lt.Decision.HOLD)])
 
-    def test_a_spike_shorter_than_the_rise_time_restarts_the_count(self):
+    def test_one_cool_reading_in_a_hot_spell_does_not_restart_the_count(self):
         samples = [(t, reading()) for t in range(0, 12, 2)] + [(12, reading(**CALM))]
         samples += [(t, reading()) for t in range(14, 40, 2)]
-        self.assertEqual(run_policy(self.policy, samples), [(34, lt.Decision.HOLD)])
+        self.assertEqual(run_policy(self.policy, samples), [(20, lt.Decision.HOLD)])
+
+    def test_brief_dips_in_a_hot_spell_do_not_restart_the_rise_count(self):
+        samples = [(t, reading(temp_c=80.0) if t % 6 == 0 else reading()) for t in range(2, 40, 2)]
+        self.assertEqual(run_policy(self.policy, samples), [(22, lt.Decision.HOLD)])
+
+    def test_a_single_hot_reading_in_a_cool_spell_does_not_hold(self):
+        samples = [(t, reading(temp_c=100.0) if t == 30 else reading(**CALM)) for t in range(0, 60, 2)]
+        self.assertEqual(run_policy(self.policy, samples), [])
+
+    def test_a_long_cool_spell_before_a_build_does_not_delay_the_switch_up(self):
+        samples = [(t, reading(**CALM)) for t in range(0, 300, 2)] + [(t, reading()) for t in range(300, 340, 2)]
+        # At 314 s the last 20 s hold eight 92 °C readings and two 60 °C ones: 85.6 °C on average.
+        self.assertEqual(run_policy(self.policy, samples), [(314, lt.Decision.HOLD)])
 
     def test_busy_cpu_alone_holds_even_when_cool(self):
         samples = [(t, reading(temp_c=60.0, busy=0.6)) for t in range(0, 22, 2)]
