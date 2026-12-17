@@ -22,7 +22,8 @@ and undone on its own.
   activity do not restart the count.
 - **Respects your choice.** If you pick a power mode yourself while the watcher holds performance,
   it leaves the mode alone for 30 minutes. It only switches up from balanced, so power-saver and
-  performance set by you are left alone.
+  performance set by you are left alone. It also reads the firmware's own mode, so a mode the power
+  service has no name for, such as a laptop's max-power set directly in the firmware, is left alone too.
 - **Hands the mode back if it stops.** It holds the mode through power-profiles-daemon, so the
   daemon returns the mode even if the watcher crashes.
 
@@ -106,6 +107,22 @@ scheduler:
 
 BFQ made the small saves that editors and browsers make 15 times slower and did not reduce the
 stalls, so it was removed.
+
+### Why there is no max-power feature
+
+Some laptops' firmware offers a max-power mode beyond performance, which the power service does not
+expose. One run with it set directly in the firmware, against run 2:
+
+| | Performance (run 2) | Max-power |
+|---|---|---|
+| Total time | 638 s | 685 s |
+| CPU temperature (median) | 96 °C | 78 °C |
+| CPU slowed by heat | 34% of the run | 4% of the run |
+| Fan (most) | 4,800 rpm | 5,600 rpm |
+
+It ran far cooler and louder but 7% slower, so it does not make builds faster. In that run the CPU's
+own energy setting stayed at its balanced value, which the power service raises only in its own
+performance mode, so part of the difference comes from that setting rather than the firmware mode.
 
 One run per setup is not a benchmark: runs differ in what was rebuilt and what else ran beside them.
 

@@ -224,6 +224,7 @@ class FakeProfiles:
 class FakeSensors:
     def __init__(self):
         self.temp, self._idle, self._total = 92.0, 0, 0
+        self.firmware = "balanced"
 
     def cpu_times(self):
         self._idle, self._total = self._idle + 90, self._total + 100
@@ -235,13 +236,17 @@ class FakeSensors:
     def package_temp_c(self):
         return self.temp
 
+    def firmware_profile(self):
+        return self.firmware
+
 
 class WatcherTests(unittest.TestCase):
     def setUp(self):
         self.now = 0.0
         self.log: list[str] = []
         self.profiles = FakeProfiles()
-        self.watcher = lt.Watcher(FakeSensors(), self.profiles, lt.PerfPolicy(lt.Thresholds(rise_s=4)),
+        self.sensors = FakeSensors()
+        self.watcher = lt.Watcher(self.sensors, self.profiles, lt.PerfPolicy(lt.Thresholds(rise_s=4)),
                                   dry_run=False, log=self.log.append, clock=lambda: self.now)
 
     def tick(self, seconds):
@@ -256,6 +261,16 @@ class WatcherTests(unittest.TestCase):
         decisions = [self.tick(2) for _ in range(10)]
         self.assertNotIn(lt.Decision.HOLD, decisions)
         self.assertTrue(any("changed by someone else" in line for line in self.log))
+
+    def test_leaves_a_firmware_mode_the_power_service_does_not_know_alone(self):
+        self.sensors.firmware = "max-power"  # set in the firmware directly; the service still says balanced
+        decisions = [self.tick(2) for _ in range(10)]
+        self.assertNotIn(lt.Decision.HOLD, decisions)
+        self.assertFalse(self.profiles.held)
+
+    def test_switches_up_when_the_firmware_agrees_with_the_service(self):
+        decisions = [self.tick(2) for _ in range(5)]
+        self.assertIn(lt.Decision.HOLD, decisions)
 
     def test_dry_run_holds_nothing(self):
         self.watcher.dry_run = True

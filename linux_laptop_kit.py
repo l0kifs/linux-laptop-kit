@@ -46,6 +46,8 @@ ZSWAP_COMPRESSOR = "zstd"
 PPD_NAME = "org.freedesktop.UPower.PowerProfiles"
 PPD_PATH = "/org/freedesktop/UPower/PowerProfiles"
 HOLD_ACTION = "org.freedesktop.UPower.PowerProfiles.hold-profile"
+# What power-profiles-daemon writes to the firmware for each of its modes.
+FIRMWARE_NAME = {"power-saver": "low-power", "balanced": "balanced", "performance": "performance"}
 
 
 # ---------------------------------------------------------------- paths and state
@@ -257,6 +259,10 @@ class Sensors:
                     value = read_text(label.with_name(label.name.replace("_label", "_input")))
                     return int(value) / 1000 if value else None
         return None
+
+    def firmware_profile(self) -> str | None:
+        """The firmware's own power mode, which can hold modes the power service has no name for."""
+        return read_text(self.paths.sys / "firmware/acpi/platform_profile")
 
     def fan_rpm(self) -> list[int]:
         values = (read_text(f) for f in sorted((self.paths.sys / "class/hwmon").glob("hwmon*/fan*_input")))
@@ -477,8 +483,17 @@ class Watcher:
         times = self.sensors.cpu_times()
         busy = busy_fraction(self._last_times, times)
         self._last_times = times
-        return Reading(on_mains=self.sensors.on_mains(), profile=self.profiles.active_profile(),
+        return Reading(on_mains=self.sensors.on_mains(), profile=self._profile(),
                        temp_c=self.sensors.package_temp_c() or 0.0, busy=busy)
+
+    def _profile(self) -> str:
+        """The service's mode, unless the firmware was set to another one behind its back
+        (max-power, say): then that one, so the watcher leaves it alone."""
+        profile = self.profiles.active_profile()
+        firmware = self.sensors.firmware_profile()
+        if firmware is None or firmware == FIRMWARE_NAME.get(profile, profile):
+            return profile
+        return f"{firmware} (set in the firmware)"
 
     def _act(self, decision: Decision, r: Reading, now: float) -> None:
         why = f"{r.temp_c:.0f} °C, {r.busy:.0%} busy, {'mains' if r.on_mains else 'battery'}"
@@ -847,6 +862,9 @@ def snapshot(paths: Paths, sensors: Sensors, profiles, busy: float, throttle_sta
         mode, holders = profiles.active_profile(), ", ".join(profiles.holders()) or "nobody"
     except Exception as error:
         mode, holders = f"unknown ({error})", "?"
+    firmware = sensors.firmware_profile()
+    if firmware is not None and firmware != FIRMWARE_NAME.get(mode, mode):
+        mode = f"{firmware} (set in the firmware; the power service says {mode})"
     temp = sensors.package_temp_c()
     lines = [
         f"{time.strftime('%H:%M:%S')}  power mode {mode} (held by {holders})  "
