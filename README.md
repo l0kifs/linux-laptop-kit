@@ -11,7 +11,6 @@ and undone on its own.
 | `watcher` | Switches the laptop to its performance power mode while the CPU is hot or busy, and back to balanced once it calms down. Performance mode runs the fans harder and lets the CPU draw more power. | power-profiles-daemon, python3-gi |
 | `zswap` | Keeps memory that is swapped out compressed in RAM (zstd) first, so less of it goes to the disk. | root (sudo) |
 | `swappiness` | Sets `vm.swappiness` to 10, so the kernel pushes app memory out to swap less eagerly. | root (sudo) |
-| `disk-priority` | Switches the disk that holds `/` to the BFQ scheduler, which serves interactive programs ahead of long background writes such as builds. The disk is matched by its serial number, because kernel names like `nvme0n1` can swap between boots. | root (sudo), the kernel's bfq module |
 
 ### How the watcher decides
 
@@ -50,7 +49,7 @@ cd linux-laptop-kit
 | `monitor` | Live view of temperature, fan, power mode, swap, zswap and disk stalls. `--once` prints one snapshot. |
 | `watch` | The watcher loop the service runs. `--dry-run --verbose` shows what it would do without holding anything. |
 
-`FEATURE` is `watcher`, `zswap`, `swappiness`, `disk-priority` or `all`. `enable`, `disable`, `revert` and `watch`
+`FEATURE` is `watcher`, `zswap`, `swappiness` or `all`. `enable`, `disable`, `revert` and `watch`
 take `--dry-run`, which prints each step and changes nothing.
 
 ## What it changes
@@ -60,7 +59,6 @@ take `--dry-run`, which prints each step and changes nothing.
 | `watcher` | `~/.config/systemd/user/linux-laptop-kit-watcher.service`, a copy of the script in `~/.local/share/linux-laptop-kit/` | the power mode, only while it holds it |
 | `zswap` | `/etc/tmpfiles.d/linux-laptop-kit-zswap.conf`, `/etc/modules-load.d/linux-laptop-kit.conf` | `/sys/module/zswap/parameters/{enabled,compressor}` |
 | `swappiness` | `/etc/sysctl.d/90-linux-laptop-kit.conf` | `vm.swappiness` |
-| `disk-priority` | `/etc/udev/rules.d/65-linux-laptop-kit-disk-priority.rules`, `/etc/modules-load.d/linux-laptop-kit-bfq.conf` | `/sys/block/<system disk>/queue/scheduler` |
 
 The values found before the first `enable` are saved in `~/.local/state/linux-laptop-kit/state.json`.
 `disable` and `revert` put them back. All changes apply immediately, with no reboot, and the files keep
@@ -71,18 +69,17 @@ them after a reboot.
 Full check runs of a large Rust workspace (formatting, lints, tests and a release build, capped at
 6 GB of memory, 4 build jobs) on a Lenovo Legion 5 16IRX9 (Core i9-14900HX, 32 GB, Kingston NV2 SSD):
 
-| | Before (5 runs) | Run 1: watcher, zswap, swappiness | Run 2: all four features |
+| | Before (5 runs) | Run 1: first watcher version | Run 2: current version |
 |---|---|---|---|
-| Total time | 454–699 s | 432 s (lints and release build already built) | 665 s |
-| Test step | 446–578 s | 423 s | 509 s |
-| Performance mode | balanced (spot readings) | from about 1 min in; balanced again 6 min after the run | from 96 s in; balanced again 2 min 19 s after the run |
+| Total time | 454–699 s | 432 s (lints and release build already built) | 638 s |
+| Test step | 446–578 s | 423 s | 493 s |
+| Performance mode | balanced (spot readings) | from about 1 min in; balanced again 6 min after the run | from 76 s in; balanced again 2 min 10 s after the run |
 | Fan | 3,900 rpm (spot reading) | 4,800 rpm | 4,800 rpm |
-| CPU slowed by heat | not measured | 34% of the run | 35% of the run, median 96 °C |
-| All programs waiting on the disk (median) | 10–26% (spot readings) | 42% | 37% |
-| A 4 KB save to disk (median / 90th percentile) | not measured | not measured | 22 / 25 ms |
-| Swap | not measured | 3 MB read back, nothing swapped out | up to 1.2 GB held compressed in RAM, 51 MB written to disk swap |
+| CPU slowed by heat | not measured | 34% of the run | 34% of the run, median 96 °C |
+| All programs waiting on the disk (median) | 10–26% (spot readings) | 42% | 36% |
+| A 4 KB save to disk (median / 90th percentile) | not measured | not measured | 1.4 / 3.0 ms |
 
-Run 2 used the current watcher, which judges both switching up and handing back by averages.
+All three features were on in both runs.
 
 What this shows on that laptop:
 
@@ -90,11 +87,25 @@ What this shows on that laptop:
   back within a few minutes. It does not make builds measurably faster: run 2 is inside the range of
   the earlier runs, and the CPU still slows itself from heat about a third of the time, because
   performance mode also raises the power it may draw.
-- **zswap and swappiness** did their job in run 2, when the build used 5.5 GB of its 6 GB cap: most
-  of what was swapped out stayed compressed in RAM instead of going to the disk.
-- **disk-priority did not fix the disk stalls.** Programs still waited on the disk for over a third
-  of the run, and a small save took about 22 ms. On this drive, the build's own writes are the cause;
-  a scheduler cannot make a slow drive faster.
+- **zswap and swappiness** do their job when memory runs short: in a run where the build used 5.5 GB
+  of its 6 GB cap, up to 1.2 GB stayed compressed in RAM and 51 MB went to the disk swap.
+- **The disk stalls come from the build's own writes** to this budget drive. None of the features
+  changes that.
+
+### Why there is no disk scheduler feature
+
+An earlier version offered BFQ, a disk scheduler meant to serve interactive programs ahead of
+background writes. Two runs on the same code, rebuilding the same 22 crates, differing only in the
+scheduler:
+
+| | BFQ | The kernel's default (none) |
+|---|---|---|
+| A 4 KB save to disk during the build (median / 90th percentile) | 21.6 / 24.7 ms | 1.4 / 3.0 ms |
+| Total time | 665 s | 638 s |
+| All programs waiting on the disk (median) | 36.6% | 36.3% |
+
+BFQ made the small saves that editors and browsers make 15 times slower and did not reduce the
+stalls, so it was removed.
 
 One run per setup is not a benchmark: runs differ in what was rebuilt and what else ran beside them.
 
@@ -103,7 +114,7 @@ One run per setup is not a benchmark: runs differ in what was rebuilt and what e
 - Linux with systemd, Python 3.10 or newer at `/usr/bin/python3`
 - For `watcher`: power-profiles-daemon with a performance mode, and python3-gi (both standard on
   Ubuntu desktop)
-- For `zswap`, `swappiness` and `disk-priority`: sudo rights
+- For `zswap` and `swappiness`: sudo rights
 
 Made and checked on Ubuntu 26.04 (kernel 7.0) on a Lenovo Legion 5 16IRX9. `check` reports anything
 missing on other machines before anything changes.
