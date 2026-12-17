@@ -68,31 +68,35 @@ them after a reboot.
 
 ## Measured
 
-One full check run of a large Rust workspace (tests and a release build, capped at 6 GB of memory,
-4 build jobs) on a Lenovo Legion 5 16IRX9 (Core i9-14900HX, 32 GB, Kingston NV2 SSD), with all
-three features on:
+Full check runs of a large Rust workspace (formatting, lints, tests and a release build, capped at
+6 GB of memory, 4 build jobs) on a Lenovo Legion 5 16IRX9 (Core i9-14900HX, 32 GB, Kingston NV2 SSD):
 
-| | Before (5 recent runs) | With all three features on (1 run) |
-|---|---|---|
-| Test step | 446–578 s | 423 s |
-| Power mode during the run | balanced | performance from about 1 min in; balanced again 6 min after the run ended |
-| Fan | 3,900 rpm | 4,800 rpm |
-| CPU slowed by heat | not measured | 34% of the run, median 96 °C |
-| All programs waiting on the disk (median) | 10–26% (spot readings) | 42% |
-| Swap traffic during the run | not measured | 3 MB in, 0 MB out |
+| | Before (5 runs) | Run 1: watcher, zswap, swappiness | Run 2: all four features |
+|---|---|---|---|
+| Total time | 454–699 s | 432 s (lints and release build already built) | 665 s |
+| Test step | 446–578 s | 423 s | 509 s |
+| Performance mode | balanced (spot readings) | from about 1 min in; balanced again 6 min after the run | from 96 s in; balanced again 2 min 19 s after the run |
+| Fan | 3,900 rpm (spot reading) | 4,800 rpm | 4,800 rpm |
+| CPU slowed by heat | not measured | 34% of the run | 35% of the run, median 96 °C |
+| All programs waiting on the disk (median) | 10–26% (spot readings) | 42% | 37% |
+| A 4 KB save to disk (median / 90th percentile) | not measured | not measured | 22 / 25 ms |
+| Swap | not measured | 3 MB read back, nothing swapped out | up to 1.2 GB held compressed in RAM, 51 MB written to disk swap |
+
+Run 2 used the current watcher, which judges both switching up and handing back by averages.
 
 What this shows on that laptop:
 
-- **The watcher** switched up as soon as the build heated the CPU, spun the fans harder, and the
-  test step was the fastest of the recent runs. The CPU still reached its heat limit, because
-  performance mode also raises the power it may draw. It took 6 minutes, not 3, to hand the mode
-  back: short bursts of activity after the build kept restarting its calm count.
-- **zswap and swappiness** had nothing to do in this run: memory never ran short, so nothing was
-  swapped. They matter when memory fills up, for example with two builds at once.
-- **The disk**, not swap, is what made the desktop wait: the build's own writes kept every program
-  waiting on the disk for 42% of the run. None of the three features changes that.
+- **The watcher** switches up when a build heats the CPU, spins the fans harder, and hands the mode
+  back within a few minutes. It does not make builds measurably faster: run 2 is inside the range of
+  the earlier runs, and the CPU still slows itself from heat about a third of the time, because
+  performance mode also raises the power it may draw.
+- **zswap and swappiness** did their job in run 2, when the build used 5.5 GB of its 6 GB cap: most
+  of what was swapped out stayed compressed in RAM instead of going to the disk.
+- **disk-priority did not fix the disk stalls.** Programs still waited on the disk for over a third
+  of the run, and a small save took about 22 ms. On this drive, the build's own writes are the cause;
+  a scheduler cannot make a slow drive faster.
 
-One run is not a benchmark: the earlier runs differ in what was rebuilt and what else ran beside them.
+One run per setup is not a benchmark: runs differ in what was rebuilt and what else ran beside them.
 
 ## Requirements
 
